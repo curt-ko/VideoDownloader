@@ -1,0 +1,693 @@
+import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
+
+// MARK: - App
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    // 按紅色叉叉只關視窗、App 繼續在背景跑（下載不中斷），⌘Q 或 Dock「結束」才真的退出
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    // 第一次開啟時提醒使用範圍
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let key = "didShowUsageNotice"
+        guard !UserDefaults.standard.bool(forKey: key) else { return }
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "使用前提醒"
+            alert.informativeText = """
+            請只下載你自己的作品、已取得授權的內容，或法律允許你個人保存的內容。
+
+            下載的影片請不要重新上傳、散布或拿來營利。各平台的服務條款可能不允許下載，使用登入狀態下載也可能影響你的帳號。
+            """
+            alert.addButton(withTitle: "我了解")
+            alert.runModal()
+            UserDefaults.standard.set(true, forKey: key)
+        }
+    }
+}
+
+@main
+struct VideoDownloaderApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+    @StateObject private var model = DownloaderModel()
+
+    var body: some Scene {
+        Window("影片下載器", id: "main") {
+            ContentView()
+                .environmentObject(model)
+                .frame(minWidth: 560, minHeight: 380)
+        }
+        .defaultSize(width: 680, height: 460)
+        .windowToolbarStyle(.unified(showsTitle: true))
+
+        Settings {
+            SettingsView()
+                .environmentObject(model)
+        }
+    }
+}
+
+// MARK: - Model
+
+enum JobStatus { case waiting, downloading, converting, done, failed, cancelled }
+
+struct Job: Identifiable {
+    let id = UUID()
+    let url: String
+    var status: JobStatus = .waiting
+    var progress: Double = 0
+    var title: String = ""
+    var files: [String] = []
+    var message: String = ""
+}
+
+/// 把 Pipe 讀到的資料切成一行一行（\n 或 \r 都算換行）
+final class LineReader {
+    private var buffer = Data()
+    func feed(_ data: Data) -> [String] {
+        buffer.append(data)
+        var lines: [String] = []
+        while let i = buffer.firstIndex(where: { $0 == 0x0A || $0 == 0x0D }) {
+            let lineData = Data(buffer[buffer.startIndex..<i])
+            buffer.removeSubrange(buffer.startIndex...i)
+            if let s = String(data: lineData, encoding: .utf8) {
+                let t = s.trimmingCharacters(in: .whitespaces)
+                if !t.isEmpty { lines.append(t) }
+            }
+        }
+        return lines
+    }
+}
+
+final class DownloaderModel: ObservableObject {
+    @Published var jobs: [Job] = [] {
+        didSet { updateDockBadge() }
+    }
+    @Published var log: String = ""
+    @Published var playSound: Bool {
+        didSet { UserDefaults.standard.set(playSound, forKey: "playSound") }
+    }
+
+    static let browsers: [(id: String, name: String)] = [
+        ("chrome", "Chrome"), ("safari", "Safari"), ("firefox", "Firefox"),
+        ("edge", "Edge"), ("brave", "Brave"), ("none", "不使用登入")
+    ]
+
+    var activeCount: Int {
+        jobs.filter { [JobStatus.waiting, .downloading, .converting].contains($0.status) }.count
+    }
+    var hasFinished: Bool {
+        jobs.contains { [JobStatus.done, .failed, .cancelled].contains($0.status) }
+    }
+
+    private func updateDockBadge() {
+        let n = activeCount
+        NSApp?.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+    }
+    @Published var saveDir: URL {
+        didSet { UserDefaults.standard.set(saveDir.path, forKey: "saveDir") }
+    }
+    @Published var browser: String {
+        didSet { UserDefaults.standard.set(browser, forKey: "browser") }
+    }
+
+    private var process: Process?
+    private var currentID: UUID?
+
+    init() {
+        let d = UserDefaults.standard
+        if let p = d.string(forKey: "saveDir") {
+            saveDir = URL(fileURLWithPath: p)
+        } else {
+            saveDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        }
+        browser = d.string(forKey: "browser") ?? "chrome"
+        playSound = d.object(forKey: "playSound") as? Bool ?? true
+    }
+
+    static func extractURLs(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .map(String.init)
+            .filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+    }
+
+    @discardableResult
+    func add(_ text: String) -> Bool {
+        let urls = Self.extractURLs(text)
+        guard !urls.isEmpty else {
+            appendLog("⚠️ 沒有找到連結：\(text)")
+            return false
+        }
+        for u in urls { jobs.append(Job(url: u)) }
+        runNext()
+        return true
+    }
+
+    private func index(of id: UUID) -> Int? { jobs.firstIndex { $0.id == id } }
+
+    func runNext() {
+        guard process == nil,
+              let i = jobs.firstIndex(where: { $0.status == .waiting }) else { return }
+        guard let script = Bundle.main.path(forResource: "download", ofType: "sh") else {
+            appendLog("❌ App 內找不到 download.sh，請重新安裝")
+            return
+        }
+        let id = jobs[i].id
+        jobs[i].status = .downloading
+        jobs[i].progress = 0
+        currentID = id
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [script, jobs[i].url, saveDir.path, browser]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        p.standardInput = FileHandle.nullDevice
+
+        let reader = LineReader()
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] h in
+            let data = h.availableData
+            if data.isEmpty { h.readabilityHandler = nil; return }
+            let lines = reader.feed(data)
+            guard !lines.isEmpty else { return }
+            DispatchQueue.main.async {
+                for l in lines { self?.handle(line: l, id: id) }
+            }
+        }
+        p.terminationHandler = { [weak self] proc in
+            let code = proc.terminationStatus
+            // 稍等一下，讓最後幾行輸出先處理完
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                self?.finish(id: id, code: code)
+            }
+        }
+
+        do {
+            try p.run()
+            process = p
+        } catch {
+            jobs[i].status = .failed
+            jobs[i].message = error.localizedDescription
+            currentID = nil
+            runNext()
+        }
+    }
+
+    private func handle(line: String, id: UUID) {
+        guard let i = index(of: id) else { return }
+
+        // 進度：[download]  45.3% of ...
+        if line.hasPrefix("[download]") {
+            let rest = line.dropFirst("[download]".count).trimmingCharacters(in: .whitespaces)
+            if let pctEnd = rest.firstIndex(of: "%"), let v = Double(rest[..<pctEnd]) {
+                jobs[i].progress = v / 100
+                return   // 進度行不寫進記錄，避免洗版
+            }
+            if let r = line.range(of: "Destination: ") {
+                let name = (String(line[r.upperBound...]) as NSString).lastPathComponent
+                if jobs[i].title.isEmpty { jobs[i].title = name }
+            }
+        }
+        if line.hasPrefix("FILE:") {
+            let path = String(line.dropFirst(5))
+            jobs[i].files.append(path)
+            jobs[i].title = (path as NSString).lastPathComponent
+            return
+        }
+        if line.hasPrefix("🔄") { jobs[i].status = .converting }
+        if line.hasPrefix("ERROR") {
+            jobs[i].message = line          // 顯示 yt-dlp 的真正錯誤原因
+        } else if line.hasPrefix("❌") && !jobs[i].message.hasPrefix("ERROR") {
+            jobs[i].message = line
+        }
+        appendLog(line)
+    }
+
+    private func finish(id: UUID, code: Int32) {
+        process = nil
+        currentID = nil
+        if let i = index(of: id) {
+            if jobs[i].status == .cancelled {
+                // 保持已取消
+            } else if code == 0 {
+                jobs[i].status = .done
+                jobs[i].progress = 1
+                if playSound { NSSound(named: "Glass")?.play() }
+            } else {
+                jobs[i].status = .failed
+                if jobs[i].message.isEmpty {
+                    jobs[i].message = "下載失敗，展開下方「詳細記錄」看原因"
+                }
+            }
+        }
+        runNext()
+    }
+
+    func cancel(_ id: UUID) {
+        guard let i = index(of: id) else { return }
+        if currentID == id, let p = process {
+            jobs[i].status = .cancelled
+            // 先結束子程序（yt-dlp / ffmpeg），再結束 zsh
+            let killer = Process()
+            killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+            killer.arguments = ["-TERM", "-P", String(p.processIdentifier)]
+            try? killer.run()
+            killer.waitUntilExit()
+            p.terminate()
+        } else if jobs[i].status == .waiting {
+            jobs[i].status = .cancelled
+        }
+    }
+
+    func retry(_ id: UUID) {
+        guard let i = index(of: id) else { return }
+        jobs[i].status = .waiting
+        jobs[i].progress = 0
+        jobs[i].message = ""
+        jobs[i].files = []
+        runNext()
+    }
+
+    func clearFinished() {
+        jobs.removeAll { [JobStatus.done, .failed, .cancelled].contains($0.status) }
+    }
+
+    func reveal(_ job: Job) {
+        let urls = job.files.map { URL(fileURLWithPath: $0) }
+            .filter { FileManager.default.fileExists(atPath: $0.path) }
+        if urls.isEmpty {
+            NSWorkspace.shared.open(saveDir)
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        }
+    }
+
+    func chooseFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = saveDir
+        panel.prompt = "選擇"
+        if panel.runModal() == .OK, let url = panel.url {
+            saveDir = url
+        }
+    }
+
+    func appendLog(_ line: String) {
+        log += line + "\n"
+        if log.count > 80_000 { log = String(log.suffix(50_000)) }
+    }
+}
+
+// MARK: - Views
+
+/// 介面狀態（不用 @State，命令列工具沒有 SwiftUI macro 外掛也能編譯）
+final class ContentState: ObservableObject {
+    @Published var input = ""
+    @Published var lastClip = ""
+    @Published var dropTargeted = false
+    @Published var showLog = false
+}
+
+final class HoverState: ObservableObject {
+    @Published var hovering = false
+}
+
+struct ContentView: View {
+    @EnvironmentObject var model: DownloaderModel
+    @StateObject private var ui = ContentState()
+    @FocusState private var inputFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            inputBar
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+
+            Divider()
+
+            Group {
+                if model.jobs.isEmpty {
+                    EmptyStateView()
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(model.jobs) { job in
+                            JobRow(job: job)
+                        }
+                    }
+                    .listStyle(.inset)
+                }
+            }
+            .overlay {
+                if ui.dropTargeted {
+                    RoundedRectangle(cornerRadius: 10)
+                        .strokeBorder(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+                        .background(Color.accentColor.opacity(0.06))
+                        .padding(8)
+                        .allowsHitTesting(false)
+                }
+            }
+
+            if ui.showLog {
+                Divider()
+                LogPanel()
+                    .frame(height: 160)
+                    .transition(.move(edge: .bottom))
+            }
+        }
+        .animation(.easeInOut(duration: 0.2), value: ui.showLog)
+        .navigationTitle("影片下載器")
+        .navigationSubtitle(subtitle)
+        .toolbar {
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    NSWorkspace.shared.open(model.saveDir)
+                } label: {
+                    Label("打開下載資料夾", systemImage: "folder")
+                }
+                .help("打開下載資料夾")
+
+                Button {
+                    model.clearFinished()
+                } label: {
+                    Label("清除已完成", systemImage: "eraser")
+                }
+                .help("把已完成、失敗和取消的項目從清單移除（不會刪檔案）")
+                .disabled(!model.hasFinished)
+
+                Toggle(isOn: $ui.showLog) {
+                    Label("詳細記錄", systemImage: "text.alignleft")
+                }
+                .help("顯示 yt-dlp 的詳細記錄")
+            }
+        }
+        .onDrop(of: [UTType.url, UTType.plainText], isTargeted: $ui.dropTargeted) { providers in
+            handleDrop(providers)
+        }
+        .onAppear {
+            inputFocused = true
+            autofill()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            autofill()
+        }
+    }
+
+    private var subtitle: String {
+        let n = model.activeCount
+        if n > 0 { return "\(n) 個項目進行中" }
+        return "儲存到「\(FileManager.default.displayName(atPath: model.saveDir.path))」"
+    }
+
+    private var inputBar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Image(systemName: "link")
+                    .foregroundStyle(.secondary)
+                TextField("貼上影片連結", text: $ui.input)
+                    .textFieldStyle(.plain)
+                    .focused($inputFocused)
+                    .onSubmit(submit)
+                if !ui.input.isEmpty {
+                    Button {
+                        ui.input = ""
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.tertiary)
+                    .help("清除")
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(Color(nsColor: .textBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(inputFocused ? Color.accentColor.opacity(0.6) : Color(nsColor: .separatorColor),
+                                  lineWidth: inputFocused ? 2 : 1)
+            )
+
+            Button("下載", action: submit)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .keyboardShortcut(.defaultAction)
+                .disabled(ui.input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func submit() {
+        let text = ui.input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        if model.add(text) { ui.input = "" }
+    }
+
+    /// 切回 App 時，如果剪貼簿裡有新的連結，自動填進輸入框
+    private func autofill() {
+        guard ui.input.isEmpty,
+              let s = NSPasteboard.general.string(forType: .string),
+              s != ui.lastClip else { return }
+        let urls = DownloaderModel.extractURLs(s)
+        guard !urls.isEmpty,
+              !model.jobs.contains(where: { urls.contains($0.url) }) else { return }
+        ui.lastClip = s
+        ui.input = urls.joined(separator: " ")
+    }
+
+    private func handleDrop(_ providers: [NSItemProvider]) -> Bool {
+        var handled = false
+        for p in providers {
+            if p.canLoadObject(ofClass: URL.self) {
+                handled = true
+                _ = p.loadObject(ofClass: URL.self) { url, _ in
+                    if let u = url {
+                        DispatchQueue.main.async { model.add(u.absoluteString) }
+                    }
+                }
+            } else if p.canLoadObject(ofClass: String.self) {
+                handled = true
+                _ = p.loadObject(ofClass: String.self) { s, _ in
+                    if let s = s {
+                        DispatchQueue.main.async { model.add(s) }
+                    }
+                }
+            }
+        }
+        return handled
+    }
+}
+
+struct EmptyStateView: View {
+    var body: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle")
+                .font(.system(size: 52, weight: .light))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(.secondary)
+                .padding(.bottom, 4)
+            Text("貼上連結開始下載")
+                .font(.title3.weight(.semibold))
+            Text("支援 Instagram、YouTube、Bilibili、Facebook、X、Google Drive")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Text("在瀏覽器複製連結後切回來，會自動帶入；也可以直接把連結拖進視窗。")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 320)
+        }
+        .padding()
+    }
+}
+
+struct LogPanel: View {
+    @EnvironmentObject var model: DownloaderModel
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(model.log.isEmpty ? "還沒有記錄" : model.log)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(model.log.isEmpty ? HierarchicalShapeStyle.tertiary : HierarchicalShapeStyle.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Color.clear.frame(height: 1).id("end")
+                }
+                .padding(10)
+            }
+            .background(Color(nsColor: .textBackgroundColor))
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: model.log) { _ in
+                proxy.scrollTo("end", anchor: .bottom)
+            }
+        }
+    }
+}
+
+struct JobRow: View {
+    let job: Job
+    @EnvironmentObject var model: DownloaderModel
+    @StateObject private var hover = HoverState()
+
+    var body: some View {
+        HStack(spacing: 12) {
+            statusIcon
+                .font(.title2)
+                .symbolRenderingMode(.hierarchical)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(job.title.isEmpty ? job.url : job.title)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                detail
+            }
+
+            Spacer(minLength: 8)
+
+            actions
+                .buttonStyle(.borderless)
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .opacity(hover.hovering || job.status == .failed || job.status == .done ? 1 : 0.5)
+        }
+        .padding(.vertical, 6)
+        .contentShape(Rectangle())
+        .onHover { hover.hovering = $0 }
+        .onTapGesture(count: 2) {
+            if job.status == .done { model.reveal(job) }
+        }
+        .contextMenu {
+            if job.status == .done {
+                Button("在 Finder 中顯示") { model.reveal(job) }
+                Divider()
+            }
+            Button("拷貝連結") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(job.url, forType: .string)
+            }
+            if job.status == .failed || job.status == .cancelled {
+                Button("重試") { model.retry(job.id) }
+            }
+        }
+    }
+
+    @ViewBuilder private var statusIcon: some View {
+        switch job.status {
+        case .waiting:
+            Image(systemName: "clock").foregroundStyle(.secondary)
+        case .downloading, .converting:
+            Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+        case .done:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .failed:
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+        case .cancelled:
+            Image(systemName: "xmark.circle").foregroundStyle(.secondary)
+        }
+    }
+
+    @ViewBuilder private var detail: some View {
+        switch job.status {
+        case .downloading:
+            HStack(spacing: 8) {
+                ProgressView(value: job.progress)
+                    .controlSize(.small)
+                Text("\(Int(job.progress * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 34, alignment: .trailing)
+            }
+        case .converting:
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.mini)
+                Text("正在轉成 H.264…")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        case .waiting:
+            caption("等待中")
+        case .done:
+            caption(job.files.count > 1 ? "已完成・\(job.files.count) 個檔案" : "已完成")
+        case .failed:
+            caption(job.message, color: .orange)
+        case .cancelled:
+            caption("已取消")
+        }
+    }
+
+    private func caption(_ s: String, color: Color = .secondary) -> some View {
+        Text(s).font(.caption).foregroundStyle(color).lineLimit(2)
+    }
+
+    @ViewBuilder private var actions: some View {
+        switch job.status {
+        case .waiting, .downloading, .converting:
+            Button { model.cancel(job.id) } label: {
+                Image(systemName: "xmark.circle.fill")
+            }
+            .help("取消")
+        case .done:
+            Button { model.reveal(job) } label: {
+                Image(systemName: "magnifyingglass.circle.fill")
+            }
+            .help("在 Finder 中顯示")
+        case .failed, .cancelled:
+            Button { model.retry(job.id) } label: {
+                Image(systemName: "arrow.clockwise.circle.fill")
+            }
+            .help("重試")
+        }
+    }
+}
+
+// MARK: - 設定視窗（⌘,）
+
+struct SettingsView: View {
+    @EnvironmentObject var model: DownloaderModel
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("儲存位置") {
+                    HStack(spacing: 8) {
+                        Image(nsImage: NSWorkspace.shared.icon(forFile: model.saveDir.path))
+                            .resizable()
+                            .frame(width: 16, height: 16)
+                        Text(FileManager.default.displayName(atPath: model.saveDir.path))
+                            .help(model.saveDir.path)
+                        Button("更改…") { model.chooseFolder() }
+                    }
+                }
+            }
+
+            Section {
+                Picker("使用登入狀態", selection: $model.browser) {
+                    ForEach(DownloaderModel.browsers, id: \.id) { b in
+                        Text(b.name).tag(b.id)
+                    }
+                }
+            } footer: {
+                Text("Instagram 和 Bilibili 的高畫質需要登入。App 會讀取所選瀏覽器的登入狀態，不會儲存你的帳號密碼。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Toggle("下載完成時播放音效", isOn: $model.playSound)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
