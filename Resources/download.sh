@@ -82,7 +82,8 @@ else
   esac
 
   run_ytdlp() {
-    yt-dlp --newline "$@" \
+    # --no-playlist：連結同時帶有影片和播放清單（&list=）時，只下載這一支
+    yt-dlp --newline --no-playlist "$@" \
       "${fmt_args[@]}" \
       -o "$SAVE_DIR/%(uploader)s_%(upload_date)s_%(id)s.%(ext)s" \
       --print-to-file after_move:filepath "$tmp" \

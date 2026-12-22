@@ -146,6 +146,7 @@ final class DownloaderModel: ObservableObject {
 
     private var process: Process?
     private var currentID: UUID?
+    private var currentStart = Date()
 
     init() {
         let d = UserDefaults.standard
@@ -190,6 +191,7 @@ final class DownloaderModel: ObservableObject {
         jobs[i].status = .downloading
         jobs[i].progress = 0
         currentID = id
+        currentStart = Date()
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -272,7 +274,7 @@ final class DownloaderModel: ObservableObject {
         currentID = nil
         if let i = index(of: id) {
             if jobs[i].status == .cancelled {
-                // 保持已取消
+                removePartialFiles(since: currentStart)
             } else if code == 0 {
                 jobs[i].status = .done
                 jobs[i].progress = 1
@@ -285,6 +287,18 @@ final class DownloaderModel: ObservableObject {
             }
         }
         runNext()
+    }
+
+    /// 取消後清掉這次下載留下的暫存檔（.part / .ytdl），不動其他檔案
+    private func removePartialFiles(since start: Date) {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: saveDir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        for url in items where ["part", "ytdl"].contains(url.pathExtension) {
+            let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+            if mod >= start.addingTimeInterval(-5) {
+                try? fm.removeItem(at: url)
+            }
+        }
     }
 
     func cancel(_ id: UUID) {
