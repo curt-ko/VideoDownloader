@@ -60,11 +60,26 @@ struct QualityOption: Identifiable, Equatable {
 
 enum ProbeState: Equatable { case idle, loading, ready, failed, drive }
 
+/// YouTube 播放清單／合輯連結
+struct PlaylistLink: Equatable {
+    let listID: String
+    let videoID: String?      // 連結指定的那支影片；純播放清單連結沒有
+
+    /// 下載整個清單用的網址
+    var fullURL: String {
+        if let v = videoID { return "https://www.youtube.com/watch?v=\(v)&list=\(listID)" }
+        return "https://www.youtube.com/playlist?list=\(listID)"
+    }
+    var isMix: Bool { listID.hasPrefix("RD") }
+}
+
 struct Job: Identifiable {
     let id = UUID()
     let url: String
     var quality: String = "original"
     var resultInfo: String = ""   // 例如「4K・H.264」
+    var playlistMode: String = "single"   // single | playlist | first
+    var playlistProgress: String = ""     // 例如「第 3／25 支」
     var status: JobStatus = .waiting
     var progress: Double = 0
     var title: String = ""
@@ -193,8 +208,18 @@ final class DownloaderModel: ObservableObject {
     @Published var quality: String = "original"
     @Published var probeState: ProbeState = .idle
     @Published var options: [QualityOption] = []
-    @Published var isPlaylist = false
-    @Published var playlistNote: String? = nil
+    @Published var playlist: PlaylistLink? = nil
+    @Published var downloadAll = false
+    @Published var playlistCount: Int? = nil
+    @Published var countingPlaylist = false
+    private var lastRaw = ""
+    private var countProcess: Process?
+
+    var playlistAllLabel: String {
+        let name = playlist?.isMix == true ? "整個合輯" : "整個清單"
+        if let n = playlistCount { return "\(name)（\(n) 支）" }
+        return countingPlaylist ? "\(name)（計算中）" : name
+    }
     private var probeURL = ""
     private var probeProcess: Process?
 
@@ -243,17 +268,26 @@ final class DownloaderModel: ObservableObject {
         return items.contains { $0.name == "list" } && !items.contains { $0.name == "v" }
     }
 
-    /// 原始連結（還沒整理）是不是跟播放清單有關，用來顯示提示
-    static func playlistNote(for raw: String) -> String? {
+    /// 從原始連結讀出播放清單資訊
+    static func playlistLink(for raw: String) -> PlaylistLink? {
         guard let c = URLComponents(string: raw),
-              let host = c.host?.lowercased(), host.contains("youtube.com") || host.contains("youtu.be") else { return nil }
+              let host = c.host?.lowercased(),
+              host.contains("youtube.com") || host.contains("youtu.be") else { return nil }
         let items = c.queryItems ?? []
-        guard let list = items.first(where: { $0.name == "list" })?.value else { return nil }
-        let hasVideo = items.contains { $0.name == "v" } || host.contains("youtu.be")
-        if hasVideo || (list.hasPrefix("RD") && list.count == 13) {
-            return "這是播放清單／合輯裡的影片，只會下載這一支"
+        guard let list = items.first(where: { $0.name == "list" })?.value, !list.isEmpty else { return nil }
+        var vid = items.first(where: { $0.name == "v" })?.value
+        if vid == nil, host.contains("youtu.be") {
+            let p = c.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !p.isEmpty { vid = p }
         }
-        return "這是播放清單，會下載清單裡的全部影片"
+        if vid == nil, list.hasPrefix("RD"), list.count == 13 { vid = String(list.dropFirst(2)) }
+        return PlaylistLink(listID: list, videoID: vid)
+    }
+
+    static func rawURLs(_ text: String) -> [String] {
+        text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .map(String.init)
+            .filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
     }
 
     static func extractURLs(_ text: String) -> [String] {
@@ -265,15 +299,21 @@ final class DownloaderModel: ObservableObject {
 
     /// 輸入框的連結一變，就去讀這支影片有哪些畫質
     func probe(text: String) {
-        let raw = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
-            .map(String.init)
-            .first { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
-        playlistNote = raw.flatMap { Self.playlistNote(for: $0) }
+        let raw = Self.rawURLs(text).first ?? ""
+        if raw != lastRaw {
+            lastRaw = raw
+            countProcess?.terminate()
+            countProcess = nil
+            playlistCount = nil
+            countingPlaylist = false
+            playlist = Self.playlistLink(for: raw)
+            downloadAll = (playlist != nil && playlist?.videoID == nil)
+            if let pl = playlist { countPlaylist(pl) }
+        }
         guard let url = Self.extractURLs(text).first else {
             probeURL = ""
             probeProcess?.terminate()
             probeProcess = nil
-            isPlaylist = false
             probeState = .idle
             options = []
             quality = "original"
@@ -283,7 +323,6 @@ final class DownloaderModel: ObservableObject {
         probeURL = url
         probeProcess?.terminate()
         probeProcess = nil
-        isPlaylist = Self.isPlaylistOnly(url)
 
         if url.contains("drive.google.com") || url.contains("docs.google.com") || url.contains("drive.usercontent.google.com") {
             probeState = .drive
@@ -337,14 +376,61 @@ final class DownloaderModel: ObservableObject {
         if !options.contains(where: { $0.id == quality }) { quality = "original" }
     }
 
+    /// 背景計算清單有幾支影片
+    private func countPlaylist(_ pl: PlaylistLink) {
+        guard let script = Bundle.main.path(forResource: "probe", ofType: "sh") else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [script, pl.fullURL, browser, "count"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        countProcess = p
+        countingPlaylist = true
+        do { try p.run() } catch { countingPlaylist = false; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 40) { [weak self] in
+            guard let self = self, self.playlist == pl, self.countingPlaylist else { return }
+            self.countProcess?.terminate()
+            self.countingPlaylist = false
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            var n: Int? = nil
+            if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let entries = obj["entries"] as? [Any], !entries.isEmpty { n = entries.count }
+                else if let c = (obj["playlist_count"] as? NSNumber)?.intValue { n = c }
+            }
+            DispatchQueue.main.async {
+                guard let self = self, self.playlist == pl else { return }
+                self.countProcess = nil
+                self.countingPlaylist = false
+                self.playlistCount = n
+            }
+        }
+    }
+
     @discardableResult
     func add(_ text: String) -> Bool {
-        let urls = Self.extractURLs(text)
-        guard !urls.isEmpty else {
+        let raws = Self.rawURLs(text)
+        guard !raws.isEmpty else {
             appendLog("⚠️ 沒有找到連結：\(text)")
             return false
         }
-        for u in urls { jobs.append(Job(url: u, quality: quality)) }
+        for raw in raws {
+            if let pl = Self.playlistLink(for: raw) {
+                if downloadAll {
+                    jobs.append(Job(url: pl.fullURL, quality: quality, playlistMode: "playlist"))
+                } else if pl.videoID == nil {
+                    jobs.append(Job(url: pl.fullURL, quality: quality, playlistMode: "first"))
+                } else {
+                    jobs.append(Job(url: Self.normalize(raw), quality: quality))
+                }
+            } else {
+                jobs.append(Job(url: Self.normalize(raw), quality: quality))
+            }
+        }
         runNext()
         return true
     }
@@ -366,7 +452,7 @@ final class DownloaderModel: ObservableObject {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [script, jobs[i].url, saveDir.path, browser, jobs[i].quality]
+        p.arguments = [script, jobs[i].url, saveDir.path, browser, jobs[i].quality, jobs[i].playlistMode]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -404,6 +490,14 @@ final class DownloaderModel: ObservableObject {
     private func handle(line: String, id: UUID) {
         guard let i = index(of: id) else { return }
 
+        // 清單進度：[download] Downloading item 3 of 25
+        if let r = line.range(of: "Downloading item ") {
+            let parts = line[r.upperBound...].split(separator: " ")
+            if parts.count >= 3, let a = Int(parts[0]), let b = Int(parts[2]) {
+                jobs[i].playlistProgress = "第 \(a)／\(b) 支"
+                jobs[i].progress = 0
+            }
+        }
         // 進度：[download]  45.3% of ...
         if line.hasPrefix("[download]") {
             let rest = line.dropFirst("[download]".count).trimmingCharacters(in: .whitespaces)
@@ -640,15 +734,33 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             linkRow
             qualityRow
-            if let note = model.playlistNote {
-                HStack(spacing: 6) {
-                    Image(systemName: "list.bullet.rectangle")
-                    Text(note)
-                }
-                .font(.caption)
-                .foregroundStyle(.orange)
+            if let pl = model.playlist {
+                playlistRow(pl)
             }
         }
+    }
+
+    // 清單：貼上播放清單／合輯連結時，選只下載一支或整個清單
+    private func playlistRow(_ pl: PlaylistLink) -> some View {
+        HStack(spacing: 10) {
+            Text(pl.isMix ? "合輯" : "清單")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Picker("清單", selection: $model.downloadAll) {
+                Text(pl.videoID == nil ? "只下載第一支" : "只下載這一支").tag(false)
+                Text(model.playlistAllLabel).tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            if model.downloadAll {
+                Text("會依序下載每一支影片")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(height: 24)
     }
 
     // 畫質：貼上連結後，列出這支影片實際有的畫質
@@ -886,6 +998,11 @@ struct JobRow: View {
         switch job.status {
         case .downloading:
             HStack(spacing: 8) {
+                if !job.playlistProgress.isEmpty {
+                    Text(job.playlistProgress)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 ProgressView(value: job.progress)
                     .controlSize(.small)
                 Text("\(Int(job.progress * 100))%")

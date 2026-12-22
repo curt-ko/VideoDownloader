@@ -7,6 +7,12 @@ setopt pipefail
 url="$1"
 SAVE_DIR="$2"
 BROWSER="${3:-chrome}"
+PLMODE="${5:-single}"     # single：只下載這一支｜playlist：整個清單｜first：清單第一支
+case "$PLMODE" in
+  playlist) pl_args=(--yes-playlist) ;;
+  first)    pl_args=(--yes-playlist --playlist-items 1) ;;
+  *)        pl_args=(--no-playlist) ;;
+esac
 QUALITY="${4:-original}"   # original，或短邊高度（2160、1080、720…）
 
 for tool in yt-dlp ffmpeg ffprobe; do
@@ -86,8 +92,7 @@ else
   esac
 
   run_ytdlp() {
-    # --no-playlist：連結同時帶有影片和播放清單（&list=）時，只下載這一支
-    yt-dlp --newline --no-playlist "$@" \
+    yt-dlp --newline "${pl_args[@]}" "$@" \
       "${fmt_args[@]}" \
       -o "$SAVE_DIR/%(uploader)s_%(upload_date)s_%(id)s.%(ext)s" \
       --print-to-file after_move:filepath "$tmp" \
