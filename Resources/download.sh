@@ -7,7 +7,7 @@ setopt pipefail
 url="$1"
 SAVE_DIR="$2"
 BROWSER="${3:-chrome}"
-QUALITY="${4:-1080}"   # original | best | 1080 | 720
+QUALITY="${4:-original}"   # original，或短邊高度（2160、1080、720…）
 
 for tool in yt-dlp ffmpeg ffprobe; do
   if ! command -v $tool >/dev/null 2>&1; then
@@ -75,10 +75,14 @@ else
 
   # 畫質 → yt-dlp 的格式排序
   case "$QUALITY" in
-    original) fmt_args=(--merge-output-format "mp4/mkv"); convert=0 ;;
-    best)     fmt_args=(-S "res,fps,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
-    720)      fmt_args=(-S "res:720,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
-    *)        fmt_args=(-S "res:1080,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
+    original)
+      # 原始畫質＝最高畫質，保留網站原本的編碼，不轉檔
+      fmt_args=(--merge-output-format "mp4/mkv"); convert=0 ;;
+    [0-9]*)
+      # 指定高度（短邊）：選這個高度以下最好的，優先 H.264，下載後不是 H.264 就轉檔
+      fmt_args=(-S "res:$QUALITY,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
+    *)
+      fmt_args=(--merge-output-format "mp4/mkv"); convert=0 ;;
   esac
 
   run_ytdlp() {

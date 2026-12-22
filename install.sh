@@ -54,8 +54,8 @@ BUILD=$(mktemp -d)
 APP="$BUILD/$APP_NAME.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
-cp Resources/download.sh Resources/AppIcon.icns "$APP/Contents/Resources/"
-chmod +x "$APP/Contents/Resources/download.sh"
+cp Resources/download.sh Resources/probe.sh Resources/AppIcon.icns "$APP/Contents/Resources/"
+chmod +x "$APP/Contents/Resources/download.sh" "$APP/Contents/Resources/probe.sh"
 
 echo "🔨 編譯中（大約 30 秒）…"
 xcrun swiftc -O -parse-as-library -swift-version 5 \

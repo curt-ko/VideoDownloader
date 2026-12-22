@@ -52,10 +52,18 @@ struct VideoDownloaderApp: App {
 
 enum JobStatus { case waiting, downloading, converting, done, failed, cancelled }
 
+struct QualityOption: Identifiable, Equatable {
+    let id: String      // "original" 或短邊高度，例如 "1080"
+    let label: String
+    let hint: String
+}
+
+enum ProbeState: Equatable { case idle, loading, ready, failed, drive }
+
 struct Job: Identifiable {
     let id = UUID()
     let url: String
-    var quality: String = "1080"
+    var quality: String = "original"
     var resultInfo: String = ""   // 例如「4K・H.264」
     var status: JobStatus = .waiting
     var progress: Double = 0
@@ -91,32 +99,74 @@ final class DownloaderModel: ObservableObject {
         didSet { UserDefaults.standard.set(playSound, forKey: "playSound") }
     }
 
-    static let qualities: [(id: String, name: String, detail: String)] = [
-        ("original", "原始畫質", "最高解析度，保留網站原本的編碼（VP9／AV1），不轉檔。最快，但 QuickTime 可能打不開"),
-        ("best", "最高畫質（H.264）", "最高解析度（可到 4K），下載後轉成 H.264，剪輯軟體直接開。4K 轉檔需要一點時間"),
-        ("1080", "1080p（H.264）", "最高 1080p，大多不用轉檔，最快拿去剪"),
-        ("720", "720p（H.264）", "最高 720p，檔案小"),
-    ]
-    static func qualityHint(_ id: String) -> String {
-        switch id {
-        case "original": return "保留網站原本的編碼，不轉檔"
-        case "best": return "可到 4K，下載後轉成 H.264"
-        case "720": return "H.264，檔案比較小"
-        default: return "H.264，大多不用轉檔"
-        }
+    // MARK: 畫質
+
+    /// 4K、2K、1080p…（以短邊計算，直式影片也適用）
+    static func resLabel(_ side: Int) -> String {
+        if side >= 4320 { return "8K" }
+        if side >= 2160 { return "4K" }
+        if side >= 1440 { return "2K" }
+        return "\(side)p"
     }
 
-    static func qualityShortName(_ id: String) -> String {
-        switch id {
-        case "original": return "原始畫質"
-        case "best": return "最高畫質"
-        case "720": return "720p"
-        default: return "1080p"
+    static func qualityName(_ id: String) -> String {
+        if id == "original" { return "原始畫質" }
+        if let h = Int(id) { return resLabel(h) }
+        return id
+    }
+
+    static func codecName(_ vcodec: String) -> String {
+        let v = vcodec.lowercased()
+        if v.hasPrefix("avc") || v.hasPrefix("h264") { return "H.264" }
+        if v.hasPrefix("vp09") || v.hasPrefix("vp9") { return "VP9" }
+        if v.hasPrefix("av01") || v.hasPrefix("av1") { return "AV1" }
+        if v.hasPrefix("hev") || v.hasPrefix("hvc") || v.hasPrefix("h265") { return "HEVC" }
+        return vcodec.split(separator: ".").first.map { String($0).uppercased() } ?? vcodec
+    }
+
+    /// 從 yt-dlp 的 JSON 整理出這支影片可選的畫質
+    static func parseOptions(_ data: Data) -> [QualityOption]? {
+        guard let text = String(data: data, encoding: .utf8),
+              let line = text.split(separator: "\n").first,
+              let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { return nil }
+        var sides = Set<Int>()
+        var best = 0
+        var bestCodec = ""
+        for f in (obj["formats"] as? [[String: Any]]) ?? [] {
+            let vcodec = f["vcodec"] as? String ?? ""
+            if vcodec == "none" { continue }
+            guard let w = (f["width"] as? NSNumber)?.intValue,
+                  let h = (f["height"] as? NSNumber)?.intValue, w > 0, h > 0 else { continue }
+            let side = min(w, h)
+            sides.insert(side)
+            if side > best { best = side; bestCodec = vcodec }
         }
+        if best == 0,
+           let w = (obj["width"] as? NSNumber)?.intValue,
+           let h = (obj["height"] as? NSNumber)?.intValue, w > 0, h > 0 {
+            best = min(w, h)
+            bestCodec = obj["vcodec"] as? String ?? ""
+        }
+        guard best > 0 else { return nil }
+
+        let codec = bestCodec.isEmpty ? "" : "・\(codecName(bestCodec))"
+        var opts = [QualityOption(id: "original",
+                                  label: "原始（\(resLabel(best))）",
+                                  hint: "最高畫質\(codec)，保留原本編碼，不轉檔")]
+        for std in [2160, 1440, 1080, 720, 480, 360] where std < best {
+            if sides.contains(where: { abs($0 - std) <= std / 20 }) {
+                opts.append(QualityOption(id: String(std), label: resLabel(std),
+                                          hint: "\(resLabel(std))，轉成 H.264，剪輯軟體直接開"))
+            }
+        }
+        return opts
     }
-        static func qualityName(_ id: String) -> String {
-        qualities.first { $0.id == id }?.name ?? id
-    }
+
+    static let fallbackOptions: [QualityOption] = [
+        QualityOption(id: "original", label: "原始", hint: "讀不到畫質清單・最高畫質，保留原本編碼"),
+        QualityOption(id: "1080", label: "1080p", hint: "讀不到畫質清單・最高 1080p，H.264"),
+        QualityOption(id: "720", label: "720p", hint: "讀不到畫質清單・最高 720p，H.264"),
+    ]
 
     static let browsers: [(id: String, name: String)] = [
         ("chrome", "Chrome"), ("safari", "Safari"), ("firefox", "Firefox"),
@@ -140,8 +190,14 @@ final class DownloaderModel: ObservableObject {
     @Published var browser: String {
         didSet { UserDefaults.standard.set(browser, forKey: "browser") }
     }
-    @Published var quality: String {
-        didSet { UserDefaults.standard.set(quality, forKey: "quality") }
+    @Published var quality: String = "original"
+    @Published var probeState: ProbeState = .idle
+    @Published var options: [QualityOption] = []
+    private var probeURL = ""
+    private var probeProcess: Process?
+
+    var currentHint: String {
+        options.first { $0.id == quality }?.hint ?? ""
     }
 
     private var process: Process?
@@ -156,7 +212,6 @@ final class DownloaderModel: ObservableObject {
             saveDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         }
         browser = d.string(forKey: "browser") ?? "chrome"
-        quality = d.string(forKey: "quality") ?? "1080"
         playSound = d.object(forKey: "playSound") as? Bool ?? true
     }
 
@@ -164,6 +219,66 @@ final class DownloaderModel: ObservableObject {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
             .filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+    }
+
+    /// 輸入框的連結一變，就去讀這支影片有哪些畫質
+    func probe(text: String) {
+        guard let url = Self.extractURLs(text).first else {
+            probeURL = ""
+            probeProcess?.terminate()
+            probeProcess = nil
+            probeState = .idle
+            options = []
+            quality = "original"
+            return
+        }
+        if url == probeURL { return }
+        probeURL = url
+        probeProcess?.terminate()
+        probeProcess = nil
+
+        if url.contains("drive.google.com") || url.contains("docs.google.com") || url.contains("drive.usercontent.google.com") {
+            probeState = .drive
+            options = []
+            quality = "original"
+            return
+        }
+        guard let script = Bundle.main.path(forResource: "probe", ofType: "sh") else {
+            useFallback(); return
+        }
+        probeState = .loading
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = [script, url, browser]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        p.standardInput = FileHandle.nullDevice
+        probeProcess = p
+        do { try p.run() } catch { useFallback(); return }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            let opts = DownloaderModel.parseOptions(data)
+            DispatchQueue.main.async {
+                guard let self = self, self.probeURL == url else { return }
+                self.probeProcess = nil
+                if let opts = opts {
+                    self.options = opts
+                    self.probeState = .ready
+                    if !opts.contains(where: { $0.id == self.quality }) { self.quality = "original" }
+                } else {
+                    self.useFallback()
+                }
+            }
+        }
+    }
+
+    private func useFallback() {
+        options = Self.fallbackOptions
+        probeState = .failed
+        if !options.contains(where: { $0.id == quality }) { quality = "original" }
     }
 
     @discardableResult
@@ -447,6 +562,9 @@ struct ContentView: View {
         .onDrop(of: [UTType.url, UTType.plainText], isTargeted: $ui.dropTargeted) { providers in
             handleDrop(providers)
         }
+        .onChange(of: ui.input) { text in
+            model.probe(text: text)
+        }
         .onAppear {
             inputFocused = true
             autofill()
@@ -469,27 +587,43 @@ struct ContentView: View {
         }
     }
 
-    // 畫質：放在輸入框正下方，選了什麼、會拿到什麼，一眼看得到
+    // 畫質：貼上連結後，列出這支影片實際有的畫質
     private var qualityRow: some View {
         HStack(spacing: 10) {
             Text("畫質")
                 .font(.callout)
                 .foregroundStyle(.secondary)
-            Picker("畫質", selection: $model.quality) {
-                ForEach(DownloaderModel.qualities, id: \.id) { q in
-                    Text(DownloaderModel.qualityShortName(q.id)).tag(q.id)
+            switch model.probeState {
+            case .idle:
+                Text("貼上連結後，會列出這支影片可以選的畫質")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .loading:
+                ProgressView().controlSize(.small)
+                Text("讀取可用畫質…")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .drive:
+                Text("Google Drive：直接下載原始檔")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            case .ready, .failed:
+                Picker("畫質", selection: $model.quality) {
+                    ForEach(model.options) { o in
+                        Text(o.label).tag(o.id)
+                    }
                 }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+                Text(model.currentHint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .fixedSize()
-            .help(DownloaderModel.qualities.first { $0.id == model.quality }?.detail ?? "")
-            Text(DownloaderModel.qualityHint(model.quality))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
             Spacer(minLength: 0)
         }
+        .frame(height: 24)
     }
 
     private var linkRow: some View {
@@ -756,18 +890,6 @@ struct SettingsView: View {
                         Button("更改…") { model.chooseFolder() }
                     }
                 }
-            }
-
-            Section {
-                Picker("畫質", selection: $model.quality) {
-                    ForEach(DownloaderModel.qualities, id: \.id) { q in
-                        Text(q.name).tag(q.id)
-                    }
-                }
-            } footer: {
-                Text(DownloaderModel.qualities.first { $0.id == model.quality }?.detail ?? "")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             Section {
