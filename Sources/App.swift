@@ -194,12 +194,13 @@ final class DownloaderModel: ObservableObject {
     @Published var probeState: ProbeState = .idle
     @Published var options: [QualityOption] = []
     @Published var isPlaylist = false
+    @Published var playlistNote: String? = nil
     private var probeURL = ""
     private var probeProcess: Process?
 
     var currentHint: String {
         let hint = options.first { $0.id == quality }?.hint ?? ""
-        return isPlaylist ? "播放清單，會下載全部影片・\(hint)" : hint
+        return hint
     }
 
     private var process: Process?
@@ -242,6 +243,19 @@ final class DownloaderModel: ObservableObject {
         return items.contains { $0.name == "list" } && !items.contains { $0.name == "v" }
     }
 
+    /// 原始連結（還沒整理）是不是跟播放清單有關，用來顯示提示
+    static func playlistNote(for raw: String) -> String? {
+        guard let c = URLComponents(string: raw),
+              let host = c.host?.lowercased(), host.contains("youtube.com") || host.contains("youtu.be") else { return nil }
+        let items = c.queryItems ?? []
+        guard let list = items.first(where: { $0.name == "list" })?.value else { return nil }
+        let hasVideo = items.contains { $0.name == "v" } || host.contains("youtu.be")
+        if hasVideo || (list.hasPrefix("RD") && list.count == 13) {
+            return "這是播放清單／合輯裡的影片，只會下載這一支"
+        }
+        return "這是播放清單，會下載清單裡的全部影片"
+    }
+
     static func extractURLs(_ text: String) -> [String] {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
@@ -251,6 +265,10 @@ final class DownloaderModel: ObservableObject {
 
     /// 輸入框的連結一變，就去讀這支影片有哪些畫質
     func probe(text: String) {
+        let raw = text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
+            .map(String.init)
+            .first { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+        playlistNote = raw.flatMap { Self.playlistNote(for: $0) }
         guard let url = Self.extractURLs(text).first else {
             probeURL = ""
             probeProcess?.terminate()
@@ -622,6 +640,14 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 10) {
             linkRow
             qualityRow
+            if let note = model.playlistNote {
+                HStack(spacing: 6) {
+                    Image(systemName: "list.bullet.rectangle")
+                    Text(note)
+                }
+                .font(.caption)
+                .foregroundStyle(.orange)
+            }
         }
     }
 
