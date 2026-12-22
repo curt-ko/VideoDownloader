@@ -74,7 +74,7 @@ cd VideoDownloader
 - 下載交給 `Resources/download.sh`：影片網站用 yt-dlp（`-S vcodec:h264` 優先選 H.264），下載完用 ffprobe 檢查編碼，不是 H.264 就用 FFmpeg 轉檔。
 - 貼上連結時先用 `Resources/probe.sh`（yt-dlp `-j`）讀取可用畫質，再決定選項。
 - Google Drive 連結直接向 Drive 下載原始檔，從回應標頭取得原本的檔名。
-- 圖示由 `scripts/make_icon.py` 產生，做成完全不透明的正方形，讓 macOS 26 自己裁圓角。
+- 圖示（白底黑色下載符號）由 `scripts/make_icon.py` 產生，做成完全不透明的正方形，讓 macOS 26 自己裁圓角。
 
 ## 使用規範與免責聲明
 
