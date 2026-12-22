@@ -153,7 +153,7 @@ final class DownloaderModel: ObservableObject {
         var opts = [QualityOption(id: "original",
                                   label: "原始（\(resLabel(best))）",
                                   hint: "最高畫質\(codec)，保留原本編碼，不轉檔")]
-        for std in [2160, 1440, 1080, 720, 480, 360] where std < best {
+        for std in [2160, 1440, 1080, 720] where std < best {
             if sides.contains(where: { abs($0 - std) <= std / 20 }) {
                 opts.append(QualityOption(id: String(std), label: resLabel(std),
                                           hint: "\(resLabel(std))，轉成 H.264，剪輯軟體直接開"))
