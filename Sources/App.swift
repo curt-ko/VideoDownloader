@@ -97,7 +97,15 @@ final class DownloaderModel: ObservableObject {
         ("1080", "1080p（H.264）", "最高 1080p，大多不用轉檔，最快拿去剪"),
         ("720", "720p（H.264）", "最高 720p，檔案小"),
     ]
-    static func qualityName(_ id: String) -> String {
+    static func qualityShortName(_ id: String) -> String {
+        switch id {
+        case "original": return "原始畫質"
+        case "best": return "最高畫質"
+        case "720": return "720p"
+        default: return "1080p"
+        }
+    }
+        static func qualityName(_ id: String) -> String {
         qualities.first { $0.id == id }?.name ?? id
     }
 
@@ -391,15 +399,18 @@ struct ContentView: View {
         .navigationSubtitle(subtitle)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Picker(selection: $model.quality) {
-                    ForEach(DownloaderModel.qualities, id: \.id) { q in
-                        Text(q.name).tag(q.id)
+                Menu {
+                    Picker("畫質", selection: $model.quality) {
+                        ForEach(DownloaderModel.qualities, id: \.id) { q in
+                            Text(q.name).tag(q.id)
+                        }
                     }
+                    .pickerStyle(.inline)
                 } label: {
-                    Label("畫質", systemImage: "slider.horizontal.3")
+                    Text(DownloaderModel.qualityShortName(model.quality))
                 }
-                .pickerStyle(.menu)
-                .help("之後加入的連結用這個畫質下載")
+                .fixedSize()
+                .help("畫質：之後加入的連結用這個畫質下載")
             }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
