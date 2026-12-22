@@ -44,7 +44,7 @@ def bevel(mask, metal):
 
 def render(metal):
     mask=shape_mask()
-    img=Image.new("RGB",(S,S),(10,10,11))
+    img=Image.new("RGB",(S,S),(0x1C,0x1C,0x1C))   # 底色 #1C1C1C
     # 圖案下方淡淡的光暈，讓金屬浮起來
     glow=mask.filter(ImageFilter.GaussianBlur(P(30))).point(lambda v:v*40//255)
     img=Image.composite(Image.new("RGB",(S,S),(70,70,78)),img,glow)
