@@ -97,6 +97,15 @@ final class DownloaderModel: ObservableObject {
         ("1080", "1080p（H.264）", "最高 1080p，大多不用轉檔，最快拿去剪"),
         ("720", "720p（H.264）", "最高 720p，檔案小"),
     ]
+    static func qualityHint(_ id: String) -> String {
+        switch id {
+        case "original": return "保留網站原本的編碼，不轉檔"
+        case "best": return "可到 4K，下載後轉成 H.264"
+        case "720": return "H.264，檔案比較小"
+        default: return "H.264，大多不用轉檔"
+        }
+    }
+
     static func qualityShortName(_ id: String) -> String {
         switch id {
         case "original": return "原始畫質"
@@ -372,6 +381,7 @@ struct ContentView: View {
                     List {
                         ForEach(model.jobs) { job in
                             JobRow(job: job)
+                                .listRowSeparator(.hidden)
                         }
                     }
                     .listStyle(.inset)
@@ -398,20 +408,6 @@ struct ContentView: View {
         .navigationTitle("影片下載器")
         .navigationSubtitle(subtitle)
         .toolbar {
-            ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Picker("畫質", selection: $model.quality) {
-                        ForEach(DownloaderModel.qualities, id: \.id) { q in
-                            Text(q.name).tag(q.id)
-                        }
-                    }
-                    .pickerStyle(.inline)
-                } label: {
-                    Text(DownloaderModel.qualityShortName(model.quality))
-                }
-                .fixedSize()
-                .help("畫質：之後加入的連結用這個畫質下載")
-            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     NSWorkspace.shared.open(model.saveDir)
@@ -453,6 +449,36 @@ struct ContentView: View {
     }
 
     private var inputBar: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            linkRow
+            qualityRow
+        }
+    }
+
+    // 畫質：放在輸入框正下方，選了什麼、會拿到什麼，一眼看得到
+    private var qualityRow: some View {
+        HStack(spacing: 10) {
+            Text("畫質")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+            Picker("畫質", selection: $model.quality) {
+                ForEach(DownloaderModel.qualities, id: \.id) { q in
+                    Text(DownloaderModel.qualityShortName(q.id)).tag(q.id)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .fixedSize()
+            .help(DownloaderModel.qualities.first { $0.id == model.quality }?.detail ?? "")
+            Text(DownloaderModel.qualityHint(model.quality))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var linkRow: some View {
         HStack(spacing: 10) {
             HStack(spacing: 6) {
                 Image(systemName: "link")
