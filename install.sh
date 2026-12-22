@@ -73,6 +73,9 @@ rm -rf "$BUILD"
 # 更新圖示快取
 touch "$DEST/$APP_NAME.app"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/$APP_NAME.app" >/dev/null 2>&1 || true
+# 清掉這個帳號的 Dock／圖示快取，換圖示後 Dock 才會更新（不需要密碼）
+CDIR=$(getconf DARWIN_USER_CACHE_DIR 2>/dev/null)
+[[ -n "$CDIR" ]] && rm -rf "$CDIR/com.apple.dock.iconcache" "$CDIR/com.apple.iconservices" 2>/dev/null
 killall Dock >/dev/null 2>&1 || true
 
 echo ""
