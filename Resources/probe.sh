@@ -11,9 +11,9 @@ command -v yt-dlp >/dev/null 2>&1 || exit 127
 url=$(print -r -- "$url" | sed -E 's#bilibili\.com/[a-zA-Z]{2}(-[a-zA-Z]+)?/video/#bilibili.com/video/#')
 
 if [[ "$BROWSER" != "none" ]]; then
-  if out=$(yt-dlp --no-playlist -j --no-warnings --cookies-from-browser "$BROWSER" "$url" 2>/dev/null) && [[ -n "$out" ]]; then
+  if out=$(yt-dlp --no-playlist --playlist-items 1 -j --no-warnings --cookies-from-browser "$BROWSER" "$url" 2>/dev/null) && [[ -n "$out" ]]; then
     print -r -- "$out"
     exit 0
   fi
 fi
-yt-dlp --no-playlist -j --no-warnings "$url" 2>/dev/null
+yt-dlp --no-playlist --playlist-items 1 -j --no-warnings "$url" 2>/dev/null

@@ -193,11 +193,13 @@ final class DownloaderModel: ObservableObject {
     @Published var quality: String = "original"
     @Published var probeState: ProbeState = .idle
     @Published var options: [QualityOption] = []
+    @Published var isPlaylist = false
     private var probeURL = ""
     private var probeProcess: Process?
 
     var currentHint: String {
-        options.first { $0.id == quality }?.hint ?? ""
+        let hint = options.first { $0.id == quality }?.hint ?? ""
+        return isPlaylist ? "播放清單，會下載全部影片・\(hint)" : hint
     }
 
     private var process: Process?
@@ -215,10 +217,36 @@ final class DownloaderModel: ObservableObject {
         playSound = d.object(forKey: "playSound") as? Bool ?? true
     }
 
+    /// YouTube 合輯（list=RD + 影片 ID，沒有 v=）→ 改成那支影片本身
+    static func normalize(_ url: String) -> String {
+        guard var c = URLComponents(string: url),
+              let host = c.host?.lowercased(), host.contains("youtube.com") else { return url }
+        let items = c.queryItems ?? []
+        let hasVideo = items.contains { $0.name == "v" }
+        if !hasVideo, let list = items.first(where: { $0.name == "list" })?.value,
+           list.hasPrefix("RD"), list.count == 13 {
+            let vid = String(list.dropFirst(2))
+            c.host = "www.youtube.com"
+            c.path = "/watch"
+            c.queryItems = [URLQueryItem(name: "v", value: vid)]
+            return c.string ?? url
+        }
+        return url
+    }
+
+    /// 只有播放清單、沒有指定影片的連結
+    static func isPlaylistOnly(_ url: String) -> Bool {
+        guard let c = URLComponents(string: url),
+              let host = c.host?.lowercased(), host.contains("youtube.com") else { return false }
+        let items = c.queryItems ?? []
+        return items.contains { $0.name == "list" } && !items.contains { $0.name == "v" }
+    }
+
     static func extractURLs(_ text: String) -> [String] {
         text.split(whereSeparator: { $0.isWhitespace || $0.isNewline })
             .map(String.init)
             .filter { $0.hasPrefix("http://") || $0.hasPrefix("https://") }
+            .map { normalize($0) }
     }
 
     /// 輸入框的連結一變，就去讀這支影片有哪些畫質
@@ -227,6 +255,7 @@ final class DownloaderModel: ObservableObject {
             probeURL = ""
             probeProcess?.terminate()
             probeProcess = nil
+            isPlaylist = false
             probeState = .idle
             options = []
             quality = "original"
@@ -236,6 +265,7 @@ final class DownloaderModel: ObservableObject {
         probeURL = url
         probeProcess?.terminate()
         probeProcess = nil
+        isPlaylist = Self.isPlaylistOnly(url)
 
         if url.contains("drive.google.com") || url.contains("docs.google.com") || url.contains("drive.usercontent.google.com") {
             probeState = .drive
@@ -257,12 +287,20 @@ final class DownloaderModel: ObservableObject {
         probeProcess = p
         do { try p.run() } catch { useFallback(); return }
 
+        // 30 秒還讀不到就放棄，改用預設選項
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+            guard let self = self, self.probeURL == url, self.probeState == .loading else { return }
+            self.probeProcess?.terminate()
+            self.probeProcess = nil
+            self.useFallback()
+        }
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let data = out.fileHandleForReading.readDataToEndOfFile()
             p.waitUntilExit()
             let opts = DownloaderModel.parseOptions(data)
             DispatchQueue.main.async {
-                guard let self = self, self.probeURL == url else { return }
+                guard let self = self, self.probeURL == url, self.probeState == .loading else { return }
                 self.probeProcess = nil
                 if let opts = opts {
                     self.options = opts
