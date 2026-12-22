@@ -1,5 +1,5 @@
 #!/bin/zsh
-# 影片下載器 App 的下載核心：download.sh <網址> <儲存資料夾> <瀏覽器|none>
+# 影片下載器 App 的下載核心：download.sh <網址> <儲存資料夾> <瀏覽器|none> <畫質>
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
 export PYTHONUNBUFFERED=1
 setopt pipefail
@@ -7,6 +7,7 @@ setopt pipefail
 url="$1"
 SAVE_DIR="$2"
 BROWSER="${3:-chrome}"
+QUALITY="${4:-1080}"   # original | best | 1080 | 720
 
 for tool in yt-dlp ffmpeg ffprobe; do
   if ! command -v $tool >/dev/null 2>&1; then
@@ -72,10 +73,17 @@ else
   # Bilibili：拿掉 /zh-Hans/、/zh-Hant/ 這類語言路徑，yt-dlp 才認得
   url=$(print -r -- "$url" | sed -E 's#bilibili\.com/[a-zA-Z]{2}(-[a-zA-Z]+)?/video/#bilibili.com/video/#')
 
+  # 畫質 → yt-dlp 的格式排序
+  case "$QUALITY" in
+    original) fmt_args=(--merge-output-format "mp4/mkv"); convert=0 ;;
+    best)     fmt_args=(-S "res,fps,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
+    720)      fmt_args=(-S "res:720,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
+    *)        fmt_args=(-S "res:1080,vcodec:h264,acodec:m4a" --merge-output-format mp4) ;;
+  esac
+
   run_ytdlp() {
     yt-dlp --newline "$@" \
-      -S "vcodec:h264,res,acodec:m4a" \
-      --merge-output-format mp4 \
+      "${fmt_args[@]}" \
       -o "$SAVE_DIR/%(uploader)s_%(upload_date)s_%(id)s.%(ext)s" \
       --print-to-file after_move:filepath "$tmp" \
       "$url" 2>&1 | tee "$ylog"
@@ -107,6 +115,30 @@ else
   fi
 fi
 
+# 轉成 H.264：超過 1080p 先用 Mac 的硬體加速（快很多），失敗再用軟體轉檔
+to_h264() {
+  local in="$1" out="$2" h="$3"
+  if (( h > 1080 )); then
+    local br=45M
+    (( h <= 1440 )) && br=24M
+    echo "⚡️ ${h}p 用硬體加速轉檔…"
+    if ffmpeg -nostdin -v error -i "$in" \
+         -c:v h264_videotoolbox -b:v $br -maxrate $br -profile:v high -pix_fmt yuv420p \
+         -c:a aac -b:a 192k -movflags +faststart "$out"; then
+      return 0
+    fi
+    echo "⚠️  硬體加速失敗，改用軟體轉檔（會比較久）…"
+    rm -f "$out"
+    ffmpeg -nostdin -v error -i "$in" \
+      -c:v libx264 -crf 18 -preset veryfast -pix_fmt yuv420p \
+      -c:a aac -b:a 192k -movflags +faststart "$out"
+    return $?
+  fi
+  ffmpeg -nostdin -v error -i "$in" \
+    -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p \
+    -c:a aac -b:a 192k -movflags +faststart "$out"
+}
+
 # ---------- 後處理：不是 H.264 就轉檔 ----------
 while IFS= read -r file; do
   [[ -f "$file" ]] || continue
@@ -116,9 +148,9 @@ while IFS= read -r file; do
   if [[ $convert -eq 1 && -n "$codec" && "$codec" != "h264" ]]; then
     echo "🔄 偵測到 $codec，轉成 H.264…"
     out="${file%.*}_h264_tmp.mp4"
-    if ffmpeg -nostdin -v error -i "$file" \
-         -c:v libx264 -crf 18 -preset slow -pix_fmt yuv420p \
-         -c:a aac -b:a 192k -movflags +faststart "$out"; then
+    height=$(ffprobe -v error -select_streams v:0 -show_entries stream=height -of csv=p=0 "$file" 2>/dev/null)
+    height=${height%%[^0-9]*}
+    if to_h264 "$file" "$out" "${height:-0}"; then
       rm -f "$file"
       file="${file%.*}.mp4"
       mv "$out" "$file"
@@ -130,6 +162,7 @@ while IFS= read -r file; do
 
   info=$(ffprobe -v error -select_streams v:0 \
     -show_entries stream=codec_name,width,height -of csv=p=0 "$file" 2>/dev/null)
+  echo "INFO:$info"
   echo "FILE:$file"
   echo "✅ 完成${info:+（$info）}：${file:t}"
 done < "$tmp"

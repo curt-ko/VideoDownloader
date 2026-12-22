@@ -55,6 +55,8 @@ enum JobStatus { case waiting, downloading, converting, done, failed, cancelled 
 struct Job: Identifiable {
     let id = UUID()
     let url: String
+    var quality: String = "1080"
+    var resultInfo: String = ""   // 例如「4K・H.264」
     var status: JobStatus = .waiting
     var progress: Double = 0
     var title: String = ""
@@ -89,6 +91,16 @@ final class DownloaderModel: ObservableObject {
         didSet { UserDefaults.standard.set(playSound, forKey: "playSound") }
     }
 
+    static let qualities: [(id: String, name: String, detail: String)] = [
+        ("original", "原始畫質", "最高解析度，保留網站原本的編碼（VP9／AV1），不轉檔。最快，但 QuickTime 可能打不開"),
+        ("best", "最高畫質（H.264）", "最高解析度（可到 4K），下載後轉成 H.264，剪輯軟體直接開。4K 轉檔需要一點時間"),
+        ("1080", "1080p（H.264）", "最高 1080p，大多不用轉檔，最快拿去剪"),
+        ("720", "720p（H.264）", "最高 720p，檔案小"),
+    ]
+    static func qualityName(_ id: String) -> String {
+        qualities.first { $0.id == id }?.name ?? id
+    }
+
     static let browsers: [(id: String, name: String)] = [
         ("chrome", "Chrome"), ("safari", "Safari"), ("firefox", "Firefox"),
         ("edge", "Edge"), ("brave", "Brave"), ("none", "不使用登入")
@@ -111,6 +123,9 @@ final class DownloaderModel: ObservableObject {
     @Published var browser: String {
         didSet { UserDefaults.standard.set(browser, forKey: "browser") }
     }
+    @Published var quality: String {
+        didSet { UserDefaults.standard.set(quality, forKey: "quality") }
+    }
 
     private var process: Process?
     private var currentID: UUID?
@@ -123,6 +138,7 @@ final class DownloaderModel: ObservableObject {
             saveDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         }
         browser = d.string(forKey: "browser") ?? "chrome"
+        quality = d.string(forKey: "quality") ?? "1080"
         playSound = d.object(forKey: "playSound") as? Bool ?? true
     }
 
@@ -139,7 +155,7 @@ final class DownloaderModel: ObservableObject {
             appendLog("⚠️ 沒有找到連結：\(text)")
             return false
         }
-        for u in urls { jobs.append(Job(url: u)) }
+        for u in urls { jobs.append(Job(url: u, quality: quality)) }
         runNext()
         return true
     }
@@ -160,7 +176,7 @@ final class DownloaderModel: ObservableObject {
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [script, jobs[i].url, saveDir.path, browser]
+        p.arguments = [script, jobs[i].url, saveDir.path, browser, jobs[i].quality]
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = pipe
@@ -209,6 +225,15 @@ final class DownloaderModel: ObservableObject {
                 let name = (String(line[r.upperBound...]) as NSString).lastPathComponent
                 if jobs[i].title.isEmpty { jobs[i].title = name }
             }
+        }
+        if line.hasPrefix("INFO:") {   // INFO:codec,寬,高
+            let parts = line.dropFirst(5).split(separator: ",").map(String.init)
+            if parts.count >= 3, let h = Int(parts[2]) {
+                let res = h >= 2160 ? "4K" : (h >= 1440 ? "2K" : "\(h)p")
+                let codec = parts[0] == "h264" ? "H.264" : parts[0].uppercased()
+                jobs[i].resultInfo = "\(res)・\(codec)"
+            }
+            return
         }
         if line.hasPrefix("FILE:") {
             let path = String(line.dropFirst(5))
@@ -267,6 +292,7 @@ final class DownloaderModel: ObservableObject {
         jobs[i].progress = 0
         jobs[i].message = ""
         jobs[i].files = []
+        jobs[i].resultInfo = ""
         runNext()
     }
 
@@ -364,6 +390,17 @@ struct ContentView: View {
         .navigationTitle("影片下載器")
         .navigationSubtitle(subtitle)
         .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Picker(selection: $model.quality) {
+                    ForEach(DownloaderModel.qualities, id: \.id) { q in
+                        Text(q.name).tag(q.id)
+                    }
+                } label: {
+                    Label("畫質", systemImage: "slider.horizontal.3")
+                }
+                .pickerStyle(.menu)
+                .help("之後加入的連結用這個畫質下載")
+            }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button {
                     NSWorkspace.shared.open(model.saveDir)
@@ -615,9 +652,9 @@ struct JobRow: View {
             .font(.caption)
             .foregroundStyle(.secondary)
         case .waiting:
-            caption("等待中")
+            caption("等待中・\(DownloaderModel.qualityName(job.quality))")
         case .done:
-            caption(job.files.count > 1 ? "已完成・\(job.files.count) 個檔案" : "已完成")
+            caption(job.files.count > 1 ? "已完成・\(job.files.count) 個檔案" : (job.resultInfo.isEmpty ? "已完成" : "已完成・\(job.resultInfo)"))
         case .failed:
             caption(job.message, color: .orange)
         case .cancelled:
@@ -668,6 +705,18 @@ struct SettingsView: View {
                         Button("更改…") { model.chooseFolder() }
                     }
                 }
+            }
+
+            Section {
+                Picker("畫質", selection: $model.quality) {
+                    ForEach(DownloaderModel.qualities, id: \.id) { q in
+                        Text(q.name).tag(q.id)
+                    }
+                }
+            } footer: {
+                Text(DownloaderModel.qualities.first { $0.id == model.quality }?.detail ?? "")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
 
             Section {
